@@ -38,16 +38,20 @@ function fileOut(f) {
   return {
     id: f.id, kind: f.kind, name: f.name, mime: f.mime, size: f.size ? Number(f.size) : null,
     created_at: f.created_at,
-    url: `/api/files/${f.id}`,
+    url: f.replaced_at ? null : `/api/files/${f.id}`,
+    replaced: Boolean(f.replaced_at),
     dropboxUrl: f.dropbox_path ? dropbox.webUrl(f.dropbox_path) : (f.link_url || null),
   };
 }
 
-const itemLabel = (it) => [it.brand, it.style].filter(Boolean).join(' ') || it.title || it.product_type || 'Product';
+const garmentLabel = (g) => [g.brand, g.style].filter(Boolean).join(' ') || g.title || g.product_type || 'Product';
+// A product's label lists every garment that runs with that print, e.g. "Comfort Colors 1717 + Independent SS4500".
+const itemLabel = (it) => [it, ...(Array.isArray(it.garments) ? it.garments : [])].map(garmentLabel).join(' + ');
 
 // State of one product, from its latest proof version (+ the client's response to it).
 function itemState(latest, response) {
   if (!latest) return 'none';
+  if (latest.internal_change_at) return 'changes'; // sales asked for changes internally
   if (response) return response.action === 'approved' ? 'approved' : 'changes';
   if (latest.sales_review_status === 'pending') return 'review';
   if (latest.sales_review_status === 'returned') return 'returned';
@@ -79,7 +83,8 @@ async function latestByItem(requestIds) {
   if (!requestIds.length) return [];
   return db.q(
     `SELECT DISTINCT ON (v.item_id) v.*, r.action AS response_action
-     FROM proof_versions v LEFT JOIN responses r ON r.version_id = v.id
+     FROM proof_versions v JOIN request_items i ON i.id = v.item_id AND i.dropped_at IS NULL
+     LEFT JOIN responses r ON r.version_id = v.id
      WHERE v.request_id = ANY($1::int[]) ORDER BY v.item_id, v.version DESC`,
     [requestIds]
   );
@@ -87,7 +92,7 @@ async function latestByItem(requestIds) {
 
 async function summaryFor(requestIds) {
   const [items, latest] = await Promise.all([
-    db.q('SELECT id, request_id FROM request_items WHERE request_id = ANY($1::int[])', [requestIds]),
+    db.q('SELECT id, request_id FROM request_items WHERE request_id = ANY($1::int[]) AND dropped_at IS NULL', [requestIds]),
     latestByItem(requestIds),
   ]);
   const byItem = new Map(latest.map((v) => [v.item_id, v]));
@@ -110,9 +115,11 @@ async function summaryFor(requestIds) {
 async function recomputeStatus(request, { userId, actor, note } = {}) {
   const [columns, automation] = await Promise.all([cols.getColumns(), cols.getAutomation()]);
   const current = columns.find((c) => c.key === request.status);
-  if (current && current.archive) return request;
   const sum = (await summaryFor([request.id])).get(request.id);
   const event = statusFromSummary(sum);
+  // Archived cards stay put unless there's new work on them — changes requested (by the client or
+  // internally), a new version, a sales review, or a proof sent again. Then they come back out.
+  if (current && current.archive && (!event || event === 'approved')) return request;
   const next = event && automation[event];
   if (!next || next === request.status) return request;
   return setStatus(request, next, { userId, actor, note });
@@ -128,11 +135,13 @@ async function loadDetail(id) {
   if (!r) return null;
   const columns = await cols.getColumns();
   const [items, files, versions, responses, activity] = await Promise.all([
-    db.q('SELECT * FROM request_items WHERE request_id = $1 ORDER BY sort, id', [id]),
+    db.q(`SELECT i.*, u.name AS dropped_by_name FROM request_items i LEFT JOIN users u ON u.id = i.dropped_by
+          WHERE i.request_id = $1 ORDER BY i.sort, i.id`, [id]),
     db.q('SELECT * FROM files WHERE request_id = $1 ORDER BY created_at', [id]),
     db.q(
-      `SELECT v.*, u.name AS created_by_name, sr.name AS sales_review_by_name
+      `SELECT v.*, u.name AS created_by_name, sr.name AS sales_review_by_name, ic.name AS internal_change_by_name
        FROM proof_versions v LEFT JOIN users u ON u.id = v.created_by LEFT JOIN users sr ON sr.id = v.sales_review_by
+       LEFT JOIN users ic ON ic.id = v.internal_change_by
        WHERE v.request_id = $1 ORDER BY v.version DESC, v.id DESC`,
       [id]
     ),
@@ -147,10 +156,11 @@ async function loadDetail(id) {
   const outVersions = versions.map((v) => ({
     ...v,
     file: fileOut(fileById.get(v.file_id)),
+    approved_file: fileOut(fileById.get(v.approved_file_id)),
     responses: responses.filter((x) => x.version_id === v.id),
     batch_items: versions.filter((x) => x.batch_id === v.batch_id).map((x) => x.item_id),
   }));
-  const outItems = items.map((it) => {
+  const allItems = items.map((it) => {
     const vs = outVersions.filter((v) => v.item_id === it.id);
     const latest = vs[0] || null;
     return {
@@ -161,6 +171,9 @@ async function loadDetail(id) {
       artwork: files.filter((f) => f.kind === 'artwork' && f.item_id === it.id).map(fileOut),
     };
   });
+  // Dropped products stay visible to staff (collapsed, restorable) but don't count toward status.
+  const outItems = allItems.filter((i) => !i.dropped_at);
+  const dropped = allItems.filter((i) => i.dropped_at);
   const summary = summarize(outItems.map((i) => i.state), outItems.filter((i) => i.state === 'awaiting' && i.versions[0].client_viewed_at).length);
   return {
     ...r,
@@ -169,6 +182,7 @@ async function loadDetail(id) {
     app_url: appRequestUrl(r),
     dropbox_folder_url: r.dropbox_folder && dropbox.enabled() ? dropbox.webUrl(r.dropbox_folder) : null,
     items: outItems,
+    dropped_items: dropped,
     summary,
     artwork: files.filter((f) => f.kind === 'artwork' && !f.item_id).map(fileOut),
     activity,
@@ -198,10 +212,12 @@ async function listRequests({ status, q, conversationId, includeDone } = {}) {
        r.created_at, r.updated_at, r.client_viewed_at, r.approved_at, r.missive_conversation_id, r.public_token,
        r.rep_id, rep.name AS rep_name, rep.picture AS rep_picture,
        r.artist_id, art.name AS artist_name, art.picture AS artist_picture,
-       (SELECT image_url FROM request_items i WHERE i.request_id = r.id AND image_url IS NOT NULL ORDER BY sort, id LIMIT 1) AS thumb,
-       (SELECT string_agg(COALESCE(NULLIF(trim(concat_ws(' ', brand, style)), ''), product_type), ', ' ORDER BY sort, id)
-          FROM request_items i WHERE i.request_id = r.id) AS products,
-       (SELECT string_agg(DISTINCT decoration_type, ', ') FROM request_items i WHERE i.request_id = r.id) AS decorations
+       (SELECT image_url FROM request_items i WHERE i.request_id = r.id AND i.dropped_at IS NULL AND image_url IS NOT NULL ORDER BY sort, id LIMIT 1) AS thumb,
+       (SELECT string_agg(COALESCE(NULLIF(trim(concat_ws(' ', brand, style)), ''), product_type)
+            || COALESCE((SELECT string_agg(' + ' || COALESCE(NULLIF(trim(concat_ws(' ', g->>'brand', g->>'style')), ''), g->>'product_type'), '')
+                         FROM jsonb_array_elements(i.garments) g), ''), ', ' ORDER BY sort, id)
+          FROM request_items i WHERE i.request_id = r.id AND i.dropped_at IS NULL) AS products,
+       (SELECT string_agg(DISTINCT decoration_type, ', ') FROM request_items i WHERE i.request_id = r.id AND i.dropped_at IS NULL) AS decorations
      FROM requests r
      LEFT JOIN users rep ON rep.id = r.rep_id
      LEFT JOIN users art ON art.id = r.artist_id

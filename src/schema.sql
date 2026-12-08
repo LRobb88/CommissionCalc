@@ -169,3 +169,31 @@ ALTER TABLE request_items ADD COLUMN IF NOT EXISTS decorator TEXT;
 -- v2.4: ad-hoc design / mockup requests (lighter form, client optional).
 ALTER TABLE requests ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'proof';
 ALTER TABLE requests ALTER COLUMN client_email DROP NOT NULL;
+
+-- v2.5: approved proofs get an APPROVED copy in Proofs/Approved.
+ALTER TABLE proof_versions ADD COLUMN IF NOT EXISTS approved_file_id INT REFERENCES files(id);
+
+-- v2.6: several garment colors per product (S&S picker).
+ALTER TABLE request_items ADD COLUMN IF NOT EXISTS colors JSONB NOT NULL DEFAULT '[]';
+
+-- v2.7: extra garments that run together with the product's print (same proof).
+ALTER TABLE request_items ADD COLUMN IF NOT EXISTS garments JSONB NOT NULL DEFAULT '[]';
+
+-- v2.8: optional job subname per product/group → file name JOBNAME-SUBNAME.
+ALTER TABLE request_items ADD COLUMN IF NOT EXISTS subname TEXT;
+
+-- v2.9: one proof file per product — new versions overwrite; older version rows are marked replaced.
+ALTER TABLE files ADD COLUMN IF NOT EXISTS replaced_at TIMESTAMPTZ;
+
+-- v2.10: internal change requests (from sales) on a proof version — never shown to the client.
+ALTER TABLE proof_versions ADD COLUMN IF NOT EXISTS internal_change_note TEXT;
+ALTER TABLE proof_versions ADD COLUMN IF NOT EXISTS internal_change_by INT REFERENCES users(id);
+ALTER TABLE proof_versions ADD COLUMN IF NOT EXISTS internal_change_at TIMESTAMPTZ;
+
+-- v2.11: where an approved proof lived before it moved to Proofs/Approved (so a revision can move it back).
+ALTER TABLE files ADD COLUMN IF NOT EXISTS pre_approval_path TEXT;
+
+-- v2.12: products the client dropped. Hidden from the client and from status, kept (restorable) for staff.
+ALTER TABLE request_items ADD COLUMN IF NOT EXISTS dropped_at TIMESTAMPTZ;
+ALTER TABLE request_items ADD COLUMN IF NOT EXISTS dropped_by INT REFERENCES users(id);
+ALTER TABLE request_items ADD COLUMN IF NOT EXISTS dropped_note TEXT;
