@@ -13,10 +13,21 @@
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(body);
     }
-    const res = await fetch(path, { method: opts.method || (body ? 'POST' : 'GET'), headers, body, credentials: 'same-origin' });
+    let res;
+    try {
+      res = await fetch(path, { method: opts.method || (body ? 'POST' : 'GET'), headers, body, credentials: 'same-origin' });
+    } catch (e) {
+      // The browser never got an answer (connection dropped, wifi blip, or the app restarting).
+      throw Object.assign(new Error("Couldn't reach the proofing app — your connection dropped or the app is restarting. Nothing you typed is lost; wait a moment and try again."), { network: true });
+    }
     if (res.status === 401) { IM.onUnauthorized(); throw new Error('Please sign in'); }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+    if (!res.ok) {
+      if ([502, 503, 504].includes(res.status)) {
+        throw Object.assign(new Error('The proofing app is restarting or busy (usually an update being installed). Wait a minute and try again — nothing you typed is lost.'), { network: true, status: res.status });
+      }
+      throw Object.assign(new Error(data.error || `Something went wrong (error ${res.status}). Try again — if it keeps happening, send a screenshot to whoever manages the app.`), { status: res.status });
+    }
     return data;
   };
 
@@ -142,6 +153,27 @@
       ta.remove();
       return ok;
     }
+  };
+
+  // Copy dropped/picked files into memory right away. A Mac screenshot dragged from its floating
+  // thumbnail (or a file that's moved or deleted before Submit) otherwise can't be read when the form
+  // is sent, and the browser reports that as a dropped connection.
+  IM.grabFiles = async (list) => {
+    const out = [];
+    for (const f of [...(list || [])]) {
+      try {
+        out.push(new File([await f.arrayBuffer()], f.name, { type: f.type, lastModified: f.lastModified }));
+      } catch {
+        IM.toast(`Couldn't read "${f.name}". If it's a screenshot, save it first (wait for the thumbnail to disappear), then add it again.`, true);
+      }
+    }
+    return out;
+  };
+  // Before submitting: find any attached file the browser can no longer read.
+  IM.unreadableFiles = async (files) => {
+    const bad = [];
+    for (const f of files) { try { await f.slice(0, 1).arrayBuffer(); } catch { bad.push(f.name); } }
+    return bad;
   };
 
   IM.busy = async (btn, fn) => {

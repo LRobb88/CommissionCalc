@@ -192,10 +192,10 @@
         const drop = m.querySelector('.p-drop'), input = m.querySelector('.p-file'), fname = m.querySelector('.p-fname');
         const setFile = (f) => { file = f; fname.textContent = f ? `${f.name} (${(f.size / 1048576).toFixed(1)} MB)` : ''; };
         drop.onclick = () => input.click();
-        input.onchange = () => setFile(input.files[0]);
+        input.onchange = async () => setFile((await IM.grabFiles([input.files[0]]))[0]);
         drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
         drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-        drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); setFile(e.dataTransfer.files[0]); });
+        drop.addEventListener('drop', async (e) => { e.preventDefault(); drop.classList.remove('over'); setFile((await IM.grabFiles([e.dataTransfer.files[0]]))[0]); });
         const review = m.querySelector('.p-review');
         review.onchange = () => m.querySelector('.p-review-box').classList.toggle('hidden', !review.checked);
         m.querySelector('.p-save').onclick = async (e) => {
